@@ -62,6 +62,136 @@ along with QEMU-PT.  If not, see <http://www.gnu.org/licenses/>.
 #include "nyx/snapshot/memory/backend/nyx_debug.h"
 #include "nyx/snapshot/memory/block_list.h"
 #include "nyx/snapshot/memory/shadow_memory.h"
+#include "block/block_int.h"
+#include "qemu/bitops.h"
+
+/* ------------------------------------------------------------------------
+ * Restore diagnostics and mitigation, controlled by environment variables:
+ *   NYX_RELOAD_MODE=fdl|ring   memory tracker to use (default: unchanged)
+ *   NYX_VERIFY_RESTORE=1       full comparison after every reset, with a report
+ *   NYX_STICKY_RESTORE=N       always restore known leaking pages, full check every N resets
+ * ------------------------------------------------------------------------ */
+extern struct kvm_dirty_gfn *kvm_dirty_gfns;   /* nyx_dirty_ring.c: NULL if the ring is off */
+
+static bool     verify_enabled;
+static uint64_t sticky_period;
+static uint64_t reset_count;
+
+#define STICKY_MAX 4096
+static uint64_t sticky_pages[STICKY_MAX];
+static uint32_t sticky_num;
+
+static void *region_snapshot(shadow_memory_t *sm, uint8_t i)
+{
+    return sm->incremental_enabled ? sm->ram_regions[i].incremental_region_ptr
+                                   : sm->ram_regions[i].snapshot_region_ptr;
+}
+
+static void sticky_add(uint64_t phys)
+{
+    for (uint32_t k = 0; k < sticky_num; k++)
+        if (sticky_pages[k] == phys)
+            return;
+    if (sticky_num < STICKY_MAX) {
+        sticky_pages[sticky_num++] = phys;
+        fprintf(stderr, "[NYX-STICKY] + page 0x%lx (%u known)\n", phys, sticky_num);
+    }
+}
+
+/* Did KVM's dirty ring record this page during the execution? */
+static bool ring_saw(fast_reload_t *self, uint64_t phys)
+{
+    nyx_dirty_ring_t *dr = self->dirty_ring_state;
+    if (!dr)
+        return false;
+    for (uint8_t j = 0; j < dr->kvm_region_slots_num; j++) {
+        slot_t *s = &dr->kvm_region_slots[j];
+        if (!s->enabled)
+            continue;
+        uint64_t start = self->shadow_memory_state->ram_regions[s->region_id].base + s->region_offset;
+        if (phys < start)
+            continue;
+        uint64_t gfn = (phys - start) >> 12;
+        if (gfn < (uint64_t)s->bitmap_size * 8)
+            return test_bit(gfn, (unsigned long *)s->bitmap);
+    }
+    return false;
+}
+
+static void report_page(fast_reload_t *self, bool classify, uint64_t phys,
+                        const uint8_t *now, const uint8_t *snap)
+{
+    size_t first = 0, last = 0, n = 0;
+    for (size_t k = 0; k < TARGET_PAGE_SIZE; k++) {
+        if (now[k] != snap[k]) {
+            if (!n)
+                first = k;
+            last = k;
+            n++;
+        }
+    }
+    fprintf(stderr, "[NYX-VERIFY] missed page phys 0x%lx: %zu byte(s) differ in [0x%zx, 0x%zx], kvm-ring=%s\n",
+            phys, n, first, last, !classify ? "n/a" : ring_saw(self, phys) ? "yes" : "no");
+    size_t start = first & ~(size_t)0xF;
+    for (size_t k = start; k < start + 32 && k < TARGET_PAGE_SIZE; k += 16) {
+        fprintf(stderr, "[NYX-VERIFY]   +%03zx snap:", k);
+        for (int b = 0; b < 16; b++)
+            fprintf(stderr, " %02x", snap[k + b]);
+        fprintf(stderr, "  now:");
+        for (int b = 0; b < 16; b++)
+            fprintf(stderr, " %02x", now[k + b]);
+        fprintf(stderr, "\n");
+    }
+}
+
+/* Compare all of RAM with the snapshot; restore and remember what differs. */
+static uint32_t full_check(fast_reload_t *self, bool report, bool classify)
+{
+    shadow_memory_t *sm     = self->shadow_memory_state;
+    uint32_t         missed = 0;
+
+    for (uint8_t i = 0; i < sm->ram_regions_num; i++) {
+        uint8_t *host = sm->ram_regions[i].host_region_ptr;
+        uint8_t *snap = region_snapshot(sm, i);
+        for (uint64_t off = 0; off < sm->ram_regions[i].size; off += TARGET_PAGE_SIZE) {
+            if (!memcmp(host + off, snap + off, TARGET_PAGE_SIZE))
+                continue;
+            uint64_t phys = sm->ram_regions[i].base + off;
+            if (snapshot_page_blocklist_check_phys_addr(self->blocklist, phys))
+                continue;
+            if (report)
+                report_page(self, classify, phys, host + off, snap + off);
+            sticky_add(phys);
+            memcpy(host + off, snap + off, TARGET_PAGE_SIZE);
+            missed++;
+        }
+    }
+    return missed;
+}
+
+/* Restore the pages already known to leak. */
+static uint32_t sticky_restore(fast_reload_t *self)
+{
+    shadow_memory_t *sm    = self->shadow_memory_state;
+    uint32_t         fixed = 0;
+
+    for (uint32_t k = 0; k < sticky_num; k++) {
+        uint64_t phys = sticky_pages[k];
+        for (uint8_t i = 0; i < sm->ram_regions_num; i++) {
+            uint64_t base = sm->ram_regions[i].base;
+            if (phys < base || phys >= base + sm->ram_regions[i].size)
+                continue;
+            uint8_t *host = (uint8_t *)sm->ram_regions[i].host_region_ptr + (phys - base);
+            uint8_t *snap = (uint8_t *)region_snapshot(sm, i) + (phys - base);
+            if (memcmp(host, snap, TARGET_PAGE_SIZE)) {
+                memcpy(host, snap, TARGET_PAGE_SIZE);
+                fixed++;
+            }
+            break;
+        }
+    }
+    return fixed;
+}
 
 void nyx_hpet_rearm(void);
 
@@ -86,6 +216,19 @@ static void fast_snapshot_init_operation(fast_reload_t *self,
     }
 
     if (!pre_snapshot) {
+        const char *m = getenv("NYX_RELOAD_MODE");
+        if (m && !strcmp(m, "ring"))
+            mode = RELOAD_MEMORY_MODE_DIRTY_RING;
+        else if (m && !strcmp(m, "fdl"))
+            mode = RELOAD_MEMORY_MODE_FDL;
+
+        verify_enabled  = getenv("NYX_VERIFY_RESTORE") != NULL;
+        const char *s   = getenv("NYX_STICKY_RESTORE");
+        sticky_period   = s ? strtoull(s, NULL, 0) : 0;
+
+        fprintf(stderr, "[NYX-VERIFY] mode %d (2=fdl, 4=ring), verify %d, sticky period %lu\n",
+                mode, verify_enabled, sticky_period);
+
         switch (mode) {
         case RELOAD_MEMORY_MODE_DEBUG:
             break;
@@ -104,6 +247,10 @@ static void fast_snapshot_init_operation(fast_reload_t *self,
             self->dirty_ring_state = nyx_dirty_ring_init(self->shadow_memory_state);
             break;
         }
+
+        /* Classification: in FDL mode, also read KVM's dirty ring (if it is enabled). */
+        if (verify_enabled && mode == RELOAD_MEMORY_MODE_FDL && !self->dirty_ring_state && kvm_dirty_gfns)
+            self->dirty_ring_state = nyx_dirty_ring_init(self->shadow_memory_state);
 
         self->fdl_user_state = nyx_fdl_user_init(self->shadow_memory_state);
         nyx_fdl_user_enable(self->fdl_user_state);
@@ -125,47 +272,57 @@ static void fast_snapshot_init_operation(fast_reload_t *self,
 static void fast_snapshot_restore_operation(fast_reload_t *self)
 {
     uint32_t num_dirty_pages = 0;
+    reset_count++;
+
+    /* What KVM's dirty ring saw during this execution (FDL mode, verification only). */
+    const bool classify = verify_enabled && mode == RELOAD_MEMORY_MODE_FDL && self->dirty_ring_state;
+    if (classify)
+        nyx_snapshot_nyx_dirty_ring_flush_and_collect(self->dirty_ring_state,
+                                                      self->shadow_memory_state, self->blocklist);
 
     switch (mode) {
     case RELOAD_MEMORY_MODE_DEBUG:
-        num_dirty_pages += nyx_snapshot_debug_restore(self->shadow_memory_state,
-                                                      self->blocklist, true);
-        break;
     case RELOAD_MEMORY_MODE_DEBUG_QUIET:
-        num_dirty_pages += nyx_snapshot_debug_restore(self->shadow_memory_state,
-                                                      self->blocklist, false);
+        num_dirty_pages += nyx_snapshot_debug_restore(self->shadow_memory_state, self->blocklist,
+                                                      mode == RELOAD_MEMORY_MODE_DEBUG);
         break;
     case RELOAD_MEMORY_MODE_FDL:
-        num_dirty_pages += nyx_snapshot_nyx_fdl_restore(self->fdl_state,
-                                                        self->shadow_memory_state,
-                                                        self->blocklist);
-        break;
     case RELOAD_MEMORY_MODE_FDL_DEBUG:
-        num_dirty_pages += nyx_snapshot_nyx_fdl_restore(self->fdl_state,
-                                                        self->shadow_memory_state,
+        num_dirty_pages += nyx_snapshot_nyx_fdl_restore(self->fdl_state, self->shadow_memory_state,
                                                         self->blocklist);
-        num_dirty_pages += nyx_snapshot_debug_restore(self->shadow_memory_state,
-                                                      self->blocklist, true);
         break;
     case RELOAD_MEMORY_MODE_DIRTY_RING:
-        num_dirty_pages +=
-            nyx_snapshot_nyx_dirty_ring_restore(self->dirty_ring_state,
-                                                self->shadow_memory_state,
-                                                self->blocklist);
-        break;
     case RELOAD_MEMORY_MODE_DIRTY_RING_DEBUG:
-        num_dirty_pages +=
-            nyx_snapshot_nyx_dirty_ring_restore(self->dirty_ring_state,
-                                                self->shadow_memory_state,
-                                                self->blocklist);
-        num_dirty_pages += nyx_snapshot_debug_restore(self->shadow_memory_state,
-                                                      self->blocklist, true);
+        num_dirty_pages += nyx_snapshot_nyx_dirty_ring_restore(self->dirty_ring_state,
+                                                               self->shadow_memory_state, self->blocklist);
         break;
     }
 
-    num_dirty_pages += nyx_snapshot_user_fdl_restore(self->fdl_user_state,
-                                                     self->shadow_memory_state,
+    num_dirty_pages += nyx_snapshot_user_fdl_restore(self->fdl_user_state, self->shadow_memory_state,
                                                      self->blocklist);
+
+    if (verify_enabled) {
+        uint32_t missed = full_check(self, true, classify);
+        if (missed)
+            fprintf(stderr, "[NYX-VERIFY] reset %lu: %u page(s) missed by the dirty tracking\n",
+                    reset_count, missed);
+        num_dirty_pages += missed;
+    } else if (sticky_period) {
+        num_dirty_pages += sticky_restore(self);
+        if (reset_count % sticky_period == 0) {
+            uint32_t missed = full_check(self, false, false);
+            if (missed)
+                fprintf(stderr, "[NYX-STICKY] reset %lu: %u new leaking page(s), %u known\n",
+                        reset_count, missed, sticky_num);
+            num_dirty_pages += missed;
+        }
+    }
+
+    /* Drop the ring's record of this execution (its pages already match the snapshot). */
+    if (classify)
+        nyx_snapshot_nyx_dirty_ring_restore(self->dirty_ring_state, self->shadow_memory_state,
+                                            self->blocklist);
+
     GET_GLOBAL_STATE()->num_dirty_pages = num_dirty_pages;
 }
 
@@ -417,16 +574,56 @@ void fast_reload_create_in_memory(fast_reload_t *self)
     cpu_synchronize_all_post_init();
 }
 
+
+/* true if a block request is still in flight (requests resumed
+ * at the end of a drain, or the next segment of a DMA chain) */
+static bool nyx_block_busy(void)
+{
+    BdrvNextIterator it;
+    BlockDriverState *bs;
+
+    for (bs = bdrv_first(&it); bs; bs = bdrv_next(&it)) {
+        if (bs->in_flight) {
+            bdrv_next_cleanup(&it);
+            return true;
+        }
+    }
+    return false;
+}
+
+
 void fast_reload_restore(fast_reload_t *self)
 {
     cpu_disable_ticks();
-    
     assert(self != NULL);
     self->dirty_pages = 0;
 
-    /* flush all pending block writes */
-    bdrv_drain_all();
+    const bool trace_dma = getenv("NYX_TRACE_DMA") != NULL;
+    if (trace_dma)
+        fprintf(stderr, "[NYX-DMA] ---- restore begin\n");
+
+    /* Drain until idle: one bdrv_drain_all() can let queued requests
+     * (or the next segment of an IDE DMA) resume after it returns, and
+     * they would then write guest RAM during the restore without being
+     * marked dirty in time. Every completion goes through
+     * address_space_unmap -> invalidate_and_set_dirty, so pages written
+     * here get recorded and restored below. */
+    unsigned drain_rounds = 0;
+    do {
+        bdrv_drain_all();
+        drain_rounds++;
+    } while (nyx_block_busy() && drain_rounds < 1000);
+
+    if (drain_rounds > 1 || trace_dma)
+        fprintf(stderr, "[NYX-DMA] ---- drained (%u round(s)%s)\n", drain_rounds,
+                nyx_block_busy() ? ", STILL BUSY" : "");
+
     memory_global_dirty_log_sync();
+
+    /* NYX_WATCH: state of the watched pages in the user FDL list,
+     * once all DMA has completed and before anything is restored. */
+    nyx_fdl_user_watch_dump(self->fdl_user_state, self->shadow_memory_state,
+                            "after-drain");
 
     nyx_block_snapshot_reset(self->block_state);
 
@@ -434,7 +631,18 @@ void fast_reload_restore(fast_reload_t *self)
 
     nyx_block_snapshot_flush(self->block_state);
 
+    /* NYX_WATCH: same check after the block/device restore, just before
+     * the memory restore. A difference with "after-drain" means the
+     * device restore wrote guest RAM or changed the list. */
+    nyx_fdl_user_watch_dump(self->fdl_user_state, self->shadow_memory_state,
+                            "before-mem-restore");
+
     fast_snapshot_restore_operation(self);
+
+    /* NYX_WATCH: after the memory restore (the list is normally emptied
+     * here, so bit=0 / pos=0 is expected). */
+    nyx_fdl_user_watch_dump(self->fdl_user_state, self->shadow_memory_state,
+                            "after-restore");
 
     nyx_device_state_post_restore(self->device_state);
     kvm_arch_put_registers(qemu_get_cpu(0), KVM_PUT_FULL_STATE_FAST);
@@ -442,9 +650,10 @@ void fast_reload_restore(fast_reload_t *self)
 
     cpu_enable_ticks();
     nyx_hpet_rearm();
-    
     qemu_clock_notify(QEMU_CLOCK_VIRTUAL);
-    
+
+    if (trace_dma)
+        fprintf(stderr, "[NYX-DMA] ---- restore end\n");
     return;
 }
 

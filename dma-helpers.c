@@ -142,6 +142,10 @@ static void dma_blk_cb(void *opaque, int ret)
         cur_addr = dbs->sg->sg[dbs->sg_cur_index].base + dbs->sg_cur_byte;
         cur_len = dbs->sg->sg[dbs->sg_cur_index].len - dbs->sg_cur_byte;
         mem = dma_memory_map(dbs->sg->as, cur_addr, &cur_len, dbs->dir);
+        if (dbs->dir == DMA_DIRECTION_FROM_DEVICE && getenv("NYX_TRACE_DMA")) {
+            fprintf(stderr, "[NYX-DMA] device->guest 0x%" PRIx64 " len 0x%" PRIx64 "\n",
+                    (uint64_t)cur_addr, (uint64_t)cur_len);
+        }
         if (!mem)
             break;
         qemu_iovec_add(&dbs->iov, mem, cur_len);

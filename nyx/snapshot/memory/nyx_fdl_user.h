@@ -36,3 +36,5 @@ uint32_t nyx_snapshot_user_fdl_restore(nyx_fdl_user_t  *self,
 void nyx_snapshot_nyx_fdl_user_save_root_pages(nyx_fdl_user_t  *self,
                                                shadow_memory_t *shadow_memory_state,
                                                snapshot_page_blocklist_t *blocklist);
+
+void nyx_fdl_user_watch_dump(nyx_fdl_user_t *self, shadow_memory_t *sm, const char *tag);

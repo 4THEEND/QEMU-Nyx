@@ -14,6 +14,29 @@
 #include "nyx/snapshot/memory/nyx_fdl_user.h"
 #include "nyx/snapshot/memory/shadow_memory.h"
 #include "nyx/mem_split.h"
+#include <stdlib.h>
+
+/* NYX_WATCH=0xaddr[,0xaddr...]: trace marking and restore of these pages */
+static uint64_t nyx_watch[16];
+static int      nyx_watch_n = -1;
+
+static bool nyx_watched(uint64_t a)
+{
+    if (nyx_watch_n < 0) {
+        nyx_watch_n = 0;
+        const char *s = getenv("NYX_WATCH");
+        while (s && *s && nyx_watch_n < 16) {
+            char *e;
+            uint64_t v = strtoull(s, &e, 16);
+            if (e == s) break;
+            nyx_watch[nyx_watch_n++] = v & ~0xFFFULL;
+            s = (*e == ',') ? e + 1 : e;
+        }
+    }
+    for (int i = 0; i < nyx_watch_n; i++)
+        if (nyx_watch[i] == (a & ~0xFFFULL)) return true;
+    return false;
+}
 
 /* debug option */
 // #define DEBUG_USER_FDL
@@ -30,8 +53,12 @@ nyx_fdl_user_t *nyx_fdl_user_init(shadow_memory_t *shadow_memory_state)
     for (uint8_t i = 0; i < shadow_memory_state->ram_regions_num; i++) {
         self->entry[i].stack =
             malloc(DIRTY_STACK_SIZE(shadow_memory_state->ram_regions[i].size));
+        /* FIX: the bitmap must start zeroed. With malloc(), stale heap bits
+         * made test_bit() true for pages that were never pushed, so those
+         * pages were never restored after a host-side (DMA) write. */
         self->entry[i].bitmap =
-            malloc(BITMAP_SIZE(shadow_memory_state->ram_regions[i].size));
+            calloc(1, BITMAP_SIZE(shadow_memory_state->ram_regions[i].size));
+        assert(self->entry[i].stack && self->entry[i].bitmap);
     }
     return self;
 }
@@ -85,6 +112,11 @@ uint32_t nyx_snapshot_user_fdl_restore(nyx_fdl_user_t  *self,
                                   entry_offset_addr;
                 void *snapshot_addr = current_region + entry_offset_addr;
 
+                /* FIX: clear the bit before the blocklist check. pos is reset
+                 * below for every entry, so a bit left set here would keep the
+                 * page out of the list forever. */
+                clear_bit(entry_offset_addr >> 12, (void *)self->entry[i].bitmap);
+
                 if (snapshot_page_blocklist_check_phys_addr(blocklist,
                                                             physical_addr) == true)
                 {
@@ -94,7 +126,6 @@ uint32_t nyx_snapshot_user_fdl_restore(nyx_fdl_user_t  *self,
 #ifdef DEBUG_USER_FDL
                 printf("%s -> %p <-- %p\n", __func__, host_addr, snapshot_addr);
 #endif
-                clear_bit(entry_offset_addr >> 12, (void *)self->entry[i].bitmap);
                 memcpy(host_addr, snapshot_addr, TARGET_PAGE_SIZE);
                 num_dirty_pages++;
             }
@@ -114,6 +145,15 @@ void nyx_fdl_user_set(nyx_fdl_user_t  *self,
 {
     if (length < 0x1000) {
         length = 0x1000;
+    }
+
+    if (nyx_watch_n != 0) {
+        uint64_t p = ram_offset_to_address(addr);
+        for (uint64_t o = 0; o < length; o += 0x1000)
+            if (nyx_watched(p + o))
+                fprintf(stderr,
+                        "[NYX-WATCH] user_set phys 0x%lx (call 0x%lx+0x%lx) enabled=%d\n",
+                        (p + o) & ~0xFFFULL, p, length, self ? self->enabled : -1);
     }
 
     if (self && self->enabled && length >= 0x1000) {
@@ -190,28 +230,42 @@ void nyx_fdl_user_set(nyx_fdl_user_t  *self,
             return;
         }
 
+        const uint64_t region_base = shadow_memory_state->ram_regions[ram_area].base;
+        const uint64_t region_end =
+            region_base + shadow_memory_state->ram_regions[ram_area].size;
 
         for (uint64_t offset = 0; offset < length; offset += 0x1000) {
             uint64_t current_addr = (addr + offset) & 0xFFFFFFFFFFFFF000;
 
-            long pfn = (long)((current_addr -
-                               shadow_memory_state->ram_regions[ram_area].base) >>
-                              12);
+            /* Guard: the region is chosen from the start address only, so a
+             * range crossing the region end would index past the bitmap and
+             * the stack and corrupt QEMU's heap. */
+            if (current_addr < region_base || current_addr >= region_end) {
+                fprintf(stderr,
+                        "[NYX-FDL] user_set out of region: 0x%lx (+0x%lx) area %d\n",
+                        addr, length, ram_area);
+                break;
+            }
+
+            long pfn = (long)((current_addr - region_base) >> 12);
 
             assert(self->entry[ram_area].bitmap);
 
-            /* TODO -> better handling of nyx_fdl_state */
-            if (!test_bit(pfn, (const unsigned long *)self->entry[ram_area].bitmap)) {
+            bool was = test_bit(pfn, (const unsigned long *)self->entry[ram_area].bitmap);
+            if (!was) {
                 set_bit(pfn, (unsigned long *)self->entry[ram_area].bitmap);
-
-                self->entry[ram_area].stack[self->entry[ram_area].pos] =
-                    current_addr & 0xFFFFFFFFFFFFF000;
+                self->entry[ram_area].stack[self->entry[ram_area].pos] = current_addr;
                 self->entry[ram_area].pos++;
+            }
+
+            if (nyx_watched(current_addr))
+                fprintf(stderr, "[NYX-WATCH]   area %d pfn 0x%lx %s, pos now %lu\n",
+                        ram_area, pfn, was ? "already set" : "pushed",
+                        (unsigned long)self->entry[ram_area].pos);
 
 #ifdef DEBUG_USER_FDL
-                printf("USER DIRTY -> 0x%lx\n", current_addr & 0xFFFFFFFFFFFFF000);
+            printf("USER DIRTY -> 0x%lx\n", current_addr);
 #endif
-            }
         }
     }
 }
@@ -237,6 +291,9 @@ void nyx_snapshot_nyx_fdl_user_save_root_pages(nyx_fdl_user_t  *self,
                 shadow_memory_state->ram_regions[i].incremental_region_ptr +
                 entry_offset_addr;
 
+            /* FIX: same as in restore, clear before the blocklist check. */
+            clear_bit(entry_offset_addr >> 12, (void *)self->entry[i].bitmap);
+
             if (snapshot_page_blocklist_check_phys_addr(blocklist, physical_addr) ==
                 true)
             {
@@ -247,7 +304,6 @@ void nyx_snapshot_nyx_fdl_user_save_root_pages(nyx_fdl_user_t  *self,
             printf("%s -> %p <-- %p\n", __func__, incremental_addr, host_addr);
 #endif
 
-            clear_bit(entry_offset_addr >> 12, (void *)self->entry[i].bitmap);
             shadow_memory_track_dirty_root_pages(shadow_memory_state,
                                                  entry_offset_addr, i);
             memcpy(incremental_addr, host_addr, TARGET_PAGE_SIZE);
@@ -255,4 +311,27 @@ void nyx_snapshot_nyx_fdl_user_save_root_pages(nyx_fdl_user_t  *self,
     }
 
     nyx_snapshot_user_fdl_reset(self);
+}
+
+/* NYX_WATCH: print the list state of each watched page */
+void nyx_fdl_user_watch_dump(nyx_fdl_user_t *self, shadow_memory_t *sm, const char *tag)
+{
+    (void)nyx_watched(0);   /* parse NYX_WATCH if not done yet */
+    if (!self || !sm || nyx_watch_n == 0) return;
+
+    for (int w = 0; w < nyx_watch_n; w++) {
+        uint64_t a = nyx_watch[w];
+        for (uint8_t i = 0; i < self->num; i++) {
+            uint64_t b = sm->ram_regions[i].base, sz = sm->ram_regions[i].size;
+            if (a < b || a >= b + sz) continue;
+            long pfn = (long)((a - b) >> 12);
+            bool in_stack = false;
+            for (uint64_t j = 0; j < self->entry[i].pos; j++)
+                if (self->entry[i].stack[j] == a) { in_stack = true; break; }
+            fprintf(stderr, "[NYX-WATCH] %s 0x%lx: enabled=%d bit=%d in_stack=%d pos=%lu\n",
+                    tag, a, self->enabled,
+                    test_bit(pfn, (const unsigned long *)self->entry[i].bitmap),
+                    in_stack, (unsigned long)self->entry[i].pos);
+        }
+    }
 }
