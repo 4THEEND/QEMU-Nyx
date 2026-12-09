@@ -89,12 +89,11 @@ typedef struct HPETState {
     uint8_t  hpet_id;           /* instance id */
 } HPETState;
 
-
+#define QEMU_NYX
 #ifdef QEMU_NYX
 /* The machine's HPET, recorded once at realize: resets no longer walk
  * the QOM tree to find it. NULL with -no-hpet. */
 static HPETState *nyx_hpet_state;
-#endif
 
 
 static uint32_t hpet_in_legacy_mode(HPETState *s)
