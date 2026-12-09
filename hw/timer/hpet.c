@@ -827,22 +827,14 @@ static void hpet_register_types(void)
 type_init(hpet_register_types)
 
 
+
 void nyx_hpet_rearm(void)
 {
-    static int logged;
     HPETState *s = nyx_hpet_state;
+    if (!s) {
+        return;                         /* -no-hpet */
+    }
 
-    if (!logged) {
-        logged = 1;
-        Object *old = object_resolve_path_type("", TYPE_HPET, NULL);
-        fprintf(stderr, "[NYX-HPET] realize pointer %p, old lookup %p, %d timer(s), rearm %s\n",
-                (void *)s, (void *)old, s ? s->num_timers : 0,
-                getenv("NYX_NO_HPET_REARM") ? "OFF" : "ON");
-    }
-    if (!s || getenv("NYX_NO_HPET_REARM")) {
-        return;
-    }
-    
     for (int i = 0; i < s->num_timers; i++) {
         HPETTimer *t = &s->timer[i];
         if (hpet_enabled(s) && timer_enabled(t)) {
