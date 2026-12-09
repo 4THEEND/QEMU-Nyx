@@ -89,8 +89,7 @@ typedef struct HPETState {
     uint8_t  hpet_id;           /* instance id */
 } HPETState;
 
-#define QEMU_NYX
-#ifdef QEMU_NYX
+
 /* The machine's HPET, recorded once at realize: resets no longer walk
  * the QOM tree to find it. NULL with -no-hpet. */
 static HPETState *nyx_hpet_state;
@@ -791,9 +790,7 @@ static void hpet_realize(DeviceState *dev, Error **errp)
     qdev_init_gpio_in(dev, hpet_handle_legacy_irq, 2);
     qdev_init_gpio_out(dev, &s->pit_enabled, 1);
 
-#ifdef QEMU_NYX
     nyx_hpet_state = s;     /* s is the HPETState that hpet_realize already uses */
-#endif
 }
 
 static Property hpet_device_properties[] = {
