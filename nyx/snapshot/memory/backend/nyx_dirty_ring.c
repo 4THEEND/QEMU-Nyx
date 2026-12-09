@@ -1,4 +1,3 @@
-
 #include "qemu/osdep.h"
 #include <sys/ioctl.h>
 
@@ -106,10 +105,47 @@ static inline void dirty_ring_collect(nyx_dirty_ring_t          *self,
                                       uint64_t                   slot,
                                       uint64_t                   gfn)
 {
-    /* sanity check */
-    assert((slot & 0xFFFF0000) == 0);
+    static int warned_as, warned_slot, warned_gfn, warned_ro;
+
+    /* address space 1 (SMM) is not tracked: report once instead of asserting */
+    if (slot & 0xFFFF0000) {
+        if (!warned_as++) {
+            fprintf(stderr, "[NYX-RING] entry for address space %lu (slot 0x%lx, gfn 0x%lx) "
+                    "ignored: not restored!\n", slot >> 16, slot, gfn);
+        }
+        return;
+    }
+
+    /* the slot id comes from KVM: never index past our table (heap corruption) */
+    if ((slot & 0xFFFF) >= self->kvm_region_slots_num) {
+        if (!warned_slot++) {
+            fprintf(stderr, "[NYX-RING] entry for slot %lu but only %u slot(s) known at init "
+                    "(gfn 0x%lx): memslot layout changed, page NOT restored!\n",
+                    slot & 0xFFFF, self->kvm_region_slots_num, gfn);
+        }
+        return;
+    }
 
     slot_t *kvm_region_slot = &self->kvm_region_slots[slot & 0xFFFF];
+
+    if (gfn >= (kvm_region_slot->size >> 12)) {
+        if (!warned_gfn++) {
+            fprintf(stderr, "[NYX-RING] gfn 0x%lx beyond slot %lu (size 0x%lx): page NOT restored!\n",
+                    gfn, slot & 0xFFFF, kvm_region_slot->size);
+        }
+        return;
+    }
+
+    set_bit(gfn, (void *)kvm_region_slot->seen);
+
+    if (!kvm_region_slot->enabled) {
+        if (!warned_ro++) {
+            fprintf(stderr, "[NYX-RING] write reported in read-only slot %lu "
+                    "(gpa 0x%lx): page NOT restored!\n",
+                    slot & 0xFFFF, kvm_region_slot->gpa + (gfn << 12));
+        }
+        return;
+    }
 
     if (test_and_set_bit(gfn, (void *)kvm_region_slot->bitmap) == false) {
         kvm_region_slot->stack[kvm_region_slot->stack_ptr] = gfn;
@@ -209,11 +245,11 @@ nyx_dirty_ring_t *nyx_dirty_ring_init(shadow_memory_t *shadow_memory)
         }
 
         self->kvm_region_slots[i].enabled = (mem->flags & KVM_MEM_READONLY) == 0;
-        self->kvm_region_slots[i].bitmap  = malloc(BITMAP_SIZE(mem->memory_size));
-        self->kvm_region_slots[i].stack = malloc(DIRTY_STACK_SIZE(mem->memory_size));
-
-        memset(self->kvm_region_slots[i].bitmap, 0, BITMAP_SIZE(mem->memory_size));
-        memset(self->kvm_region_slots[i].stack, 0, DIRTY_STACK_SIZE(mem->memory_size));
+        self->kvm_region_slots[i].bitmap  = calloc(1, BITMAP_SIZE(mem->memory_size) + 8);
+        self->kvm_region_slots[i].stack   = calloc(1, DIRTY_STACK_SIZE(mem->memory_size) + 8);
+        self->kvm_region_slots[i].seen    = calloc(1, BITMAP_SIZE(mem->memory_size) + 8);
+        self->kvm_region_slots[i].gpa     = mem->start_addr;
+        self->kvm_region_slots[i].size    = mem->memory_size;
 
         self->kvm_region_slots[i].bitmap_size = BITMAP_SIZE(mem->memory_size);
 
@@ -240,6 +276,19 @@ nyx_dirty_ring_t *nyx_dirty_ring_init(shadow_memory_t *shadow_memory)
             }
             assert(ram_region_found);
         }
+    }
+
+    for (int i = 0; i < self->kvm_region_slots_num; i++) {
+        slot_t *s = &self->kvm_region_slots[i];
+        fprintf(stderr, "[NYX-RING] slot %d: gpa 0x%09lx-0x%09lx (%6lu MB) %s region %d off 0x%lx\n",
+                i, s->gpa, s->gpa + s->size, s->size >> 20,
+                s->enabled ? "rw" : "RO", s->region_id, s->region_offset);
+    }
+    for (int j = 0; j < shadow_memory->ram_regions_num; j++) {
+        fprintf(stderr, "[NYX-RING] ram region %d: gpa 0x%09lx-0x%09lx (%6lu MB)\n", j,
+                (uint64_t)shadow_memory->ram_regions[j].base,
+                (uint64_t)(shadow_memory->ram_regions[j].base + shadow_memory->ram_regions[j].size),
+                (uint64_t)shadow_memory->ram_regions[j].size >> 20);
     }
 
 #ifdef DEBUG__PRINT_DIRTY_RING
@@ -291,6 +340,7 @@ static uint32_t restore_memory(nyx_dirty_ring_t          *self,
                 if (snapshot_page_blocklist_check_phys_addr(blocklist,
                                                             physical_addr) == true)
                 {
+                    clear_bit(gfn, (void *)kvm_region_slot->bitmap);
                     continue;
                 }
 
@@ -347,6 +397,7 @@ static void save_root_pages(nyx_dirty_ring_t          *self,
                 if (snapshot_page_blocklist_check_phys_addr(blocklist,
                                                             physical_addr) == true)
                 {
+                    clear_bit(gfn, (void *)kvm_region_slot->bitmap);
                     continue;
                 }
 
@@ -400,4 +451,29 @@ void nyx_snapshot_nyx_dirty_ring_flush_and_collect(nyx_dirty_ring_t *self,
 {
     dirty_ring_flush_and_collect(self, shadow_memory_state, blocklist,
                                  kvm_get_vm_fd(kvm_state));
+}
+
+int nyx_dirty_ring_seen(nyx_dirty_ring_t *self, uint64_t phys)
+{
+    if (!self) {
+        return -1;
+    }
+    for (int i = 0; i < self->kvm_region_slots_num; i++) {
+        slot_t *s = &self->kvm_region_slots[i];
+        if (s->size && phys >= s->gpa && phys < s->gpa + s->size) {
+            return test_bit((phys - s->gpa) >> 12, (void *)s->seen) ? 1 : 0;
+        }
+    }
+    return -1;
+}
+
+void nyx_dirty_ring_seen_reset(nyx_dirty_ring_t *self)
+{
+    if (!self) {
+        return;
+    }
+    for (int i = 0; i < self->kvm_region_slots_num; i++) {
+        slot_t *s = &self->kvm_region_slots[i];
+        memset(s->seen, 0, BITMAP_SIZE(s->size) + 8);
+    }
 }

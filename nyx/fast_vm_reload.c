@@ -99,23 +99,13 @@ static void sticky_add(uint64_t phys)
 }
 
 /* Did KVM's dirty ring record this page during the execution? */
-static bool ring_saw(fast_reload_t *self, uint64_t phys)
+static const char *ring_saw(fast_reload_t *self, uint64_t phys)
 {
-    nyx_dirty_ring_t *dr = self->dirty_ring_state;
-    if (!dr)
-        return false;
-    for (uint8_t j = 0; j < dr->kvm_region_slots_num; j++) {
-        slot_t *s = &dr->kvm_region_slots[j];
-        if (!s->enabled)
-            continue;
-        uint64_t start = self->shadow_memory_state->ram_regions[s->region_id].base + s->region_offset;
-        if (phys < start)
-            continue;
-        uint64_t gfn = (phys - start) >> 12;
-        if (gfn < (uint64_t)s->bitmap_size * 8)
-            return test_bit(gfn, (unsigned long *)s->bitmap);
+    switch (nyx_dirty_ring_seen(self->dirty_ring_state, phys)) {
+    case 1:  return "SEEN";      /* reported, yet not restored → bug in QEMU-Nyx */
+    case 0:  return "not-seen";  /* KVM never reported the write */
+    default: return "NO-SLOT";   /* address not covered by any KVM slot */
     }
-    return false;
 }
 
 static void report_page(fast_reload_t *self, bool classify, uint64_t phys,
@@ -131,7 +121,7 @@ static void report_page(fast_reload_t *self, bool classify, uint64_t phys,
         }
     }
     fprintf(stderr, "[NYX-VERIFY] missed page phys 0x%lx: %zu byte(s) differ in [0x%zx, 0x%zx], kvm-ring=%s\n",
-            phys, n, first, last, !classify ? "n/a" : ring_saw(self, phys) ? "yes" : "no");
+            phys, n, first, last, ring_saw(self, phys));
     size_t start = first & ~(size_t)0xF;
     for (size_t k = start; k < start + 32 && k < TARGET_PAGE_SIZE; k += 16) {
         fprintf(stderr, "[NYX-VERIFY]   +%03zx snap:", k);
@@ -638,6 +628,7 @@ void fast_reload_restore(fast_reload_t *self)
                             "before-mem-restore");
 
     fast_snapshot_restore_operation(self);
+    nyx_dirty_ring_seen_reset(self->dirty_ring_state);
 
     /* NYX_WATCH: after the memory restore (the list is normally emptied
      * here, so bit=0 / pos=0 is expected). */

@@ -21,6 +21,11 @@ typedef struct slot_s {
     uint64_t  bitmap_size; // remove me later
     uint64_t *stack;
     uint64_t  stack_ptr;
+
+    /* NYX diagnostics */
+    uint64_t gpa;   /* guest physical start of the KVM slot */
+    uint64_t size;  /* KVM slot size in bytes */
+    void    *seen;  /* pages reported by the ring since the last seen_reset */
 } slot_t;
 
 typedef struct nyx_dirty_ring_s {
@@ -50,3 +55,9 @@ void nyx_snapshot_nyx_dirty_ring_flush(void);
 void nyx_snapshot_nyx_dirty_ring_flush_and_collect(nyx_dirty_ring_t *self,
                                                    shadow_memory_t *shadow_memory_state,
                                                    snapshot_page_blocklist_t *blocklist);
+
+/* NYX diagnostics: did the dirty ring report this guest-physical page since the
+ * last nyx_dirty_ring_seen_reset()?  1 = yes, 0 = no, -1 = no enabled KVM slot
+ * covers this address (the page can never be tracked by the ring). */
+int  nyx_dirty_ring_seen(nyx_dirty_ring_t *self, uint64_t phys);
+void nyx_dirty_ring_seen_reset(nyx_dirty_ring_t *self);
