@@ -38,3 +38,6 @@ void nyx_snapshot_nyx_fdl_user_save_root_pages(nyx_fdl_user_t  *self,
                                                snapshot_page_blocklist_t *blocklist);
 
 void nyx_fdl_user_watch_dump(nyx_fdl_user_t *self, shadow_memory_t *sm, const char *tag);
+
+int  nyx_fdl_user_seen(nyx_fdl_user_t *self, shadow_memory_t *sm, uint64_t phys);
+void nyx_fdl_user_seen_reset(nyx_fdl_user_t *self);

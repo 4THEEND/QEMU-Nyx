@@ -101,11 +101,13 @@ static void sticky_add(uint64_t phys)
 /* Did KVM's dirty ring record this page during the execution? */
 static const char *ring_saw(fast_reload_t *self, uint64_t phys)
 {
-    switch (nyx_dirty_ring_seen(self->dirty_ring_state, phys)) {
-    case 1:  return "SEEN";      /* reported, yet not restored → bug in QEMU-Nyx */
-    case 0:  return "not-seen";  /* KVM never reported the write */
-    default: return "NO-SLOT";   /* address not covered by any KVM slot */
-    }
+    static char buf[64];
+    int r = self->dirty_ring_state ? nyx_dirty_ring_seen(self->dirty_ring_state, phys) : -2;
+    int u = nyx_fdl_user_seen(self->fdl_user_state, self->shadow_memory_state, phys);
+    snprintf(buf, sizeof(buf), "%s user-fdl=%s",
+             r == 1 ? "SEEN" : r == 0 ? "not-seen" : r == -1 ? "NO-SLOT" : "n/a",
+             u == 1 ? "SEEN" : u == 0 ? "not-seen" : "n/a");
+    return buf;
 }
 
 static void report_page(fast_reload_t *self, bool classify, uint64_t phys,
@@ -629,6 +631,7 @@ void fast_reload_restore(fast_reload_t *self)
 
     fast_snapshot_restore_operation(self);
     nyx_dirty_ring_seen_reset(self->dirty_ring_state);
+    nyx_fdl_user_seen_reset(self->fdl_user_state);
 
     /* NYX_WATCH: after the memory restore (the list is normally emptied
      * here, so bit=0 / pos=0 is expected). */
