@@ -38,6 +38,11 @@ static bool nyx_watched(uint64_t a)
     return false;
 }
 
+/* NYX diagnostics: pages marked by QEMU (DMA, Nyx writes) since the last
+ * nyx_fdl_user_seen_reset(), kept apart from the restore bitmap. */
+static unsigned long *nyx_user_seen[8];
+static uint64_t       nyx_user_seen_size[8];
+
 /* debug option */
 // #define DEBUG_USER_FDL
 
@@ -59,6 +64,10 @@ nyx_fdl_user_t *nyx_fdl_user_init(shadow_memory_t *shadow_memory_state)
         self->entry[i].bitmap =
             calloc(1, BITMAP_SIZE(shadow_memory_state->ram_regions[i].size));
         assert(self->entry[i].stack && self->entry[i].bitmap);
+
+        nyx_user_seen_size[i] = BITMAP_SIZE(shadow_memory_state->ram_regions[i].size) + 8;
+        nyx_user_seen[i]      = calloc(1, nyx_user_seen_size[i]);
+        assert(nyx_user_seen[i]);
     }
     return self;
 }
@@ -251,6 +260,10 @@ void nyx_fdl_user_set(nyx_fdl_user_t  *self,
 
             assert(self->entry[ram_area].bitmap);
 
+            if (ram_area < 8 && nyx_user_seen[ram_area]) {
+                set_bit(pfn, nyx_user_seen[ram_area]);
+            }
+
             bool was = test_bit(pfn, (const unsigned long *)self->entry[ram_area].bitmap);
             if (!was) {
                 set_bit(pfn, (unsigned long *)self->entry[ram_area].bitmap);
@@ -332,6 +345,30 @@ void nyx_fdl_user_watch_dump(nyx_fdl_user_t *self, shadow_memory_t *sm, const ch
                     tag, a, self->enabled,
                     test_bit(pfn, (const unsigned long *)self->entry[i].bitmap),
                     in_stack, (unsigned long)self->entry[i].pos);
+        }
+    }
+}
+
+/* 1 = QEMU marked this page since the last reset, 0 = no, -1 = not in RAM */
+int nyx_fdl_user_seen(nyx_fdl_user_t *self, shadow_memory_t *sm, uint64_t phys)
+{
+    if (!self || !sm) {
+        return -1;
+    }
+    for (uint8_t i = 0; i < self->num && i < 8; i++) {
+        uint64_t b = sm->ram_regions[i].base, sz = sm->ram_regions[i].size;
+        if (phys >= b && phys < b + sz && nyx_user_seen[i]) {
+            return test_bit((long)((phys - b) >> 12), nyx_user_seen[i]) ? 1 : 0;
+        }
+    }
+    return -1;
+}
+
+void nyx_fdl_user_seen_reset(nyx_fdl_user_t *self)
+{
+    for (int i = 0; i < 8; i++) {
+        if (nyx_user_seen[i]) {
+            memset(nyx_user_seen[i], 0, nyx_user_seen_size[i]);
         }
     }
 }
