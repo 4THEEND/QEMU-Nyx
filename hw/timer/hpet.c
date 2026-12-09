@@ -89,6 +89,14 @@ typedef struct HPETState {
     uint8_t  hpet_id;           /* instance id */
 } HPETState;
 
+
+#ifdef QEMU_NYX
+/* The machine's HPET, recorded once at realize: resets no longer walk
+ * the QOM tree to find it. NULL with -no-hpet. */
+static HPETState *nyx_hpet_state;
+#endif
+
+
 static uint32_t hpet_in_legacy_mode(HPETState *s)
 {
     return s->config & HPET_CFG_LEGACY;
@@ -783,6 +791,10 @@ static void hpet_realize(DeviceState *dev, Error **errp)
 
     qdev_init_gpio_in(dev, hpet_handle_legacy_irq, 2);
     qdev_init_gpio_out(dev, &s->pit_enabled, 1);
+
+#ifdef QEMU_NYX
+    nyx_hpet_state = s;     /* s is the HPETState that hpet_realize already uses */
+#endif
 }
 
 static Property hpet_device_properties[] = {
@@ -821,11 +833,10 @@ type_init(hpet_register_types)
 
 void nyx_hpet_rearm(void)
 {
-    Object *o = object_resolve_path_type("", TYPE_HPET, NULL);
-    if (!o) {
+    HPETState *s = nyx_hpet_state;
+    if (!s) {
         return;                         /* -no-hpet */
     }
-    HPETState *s = HPET(o);
 
     for (int i = 0; i < s->num_timers; i++) {
         HPETTimer *t = &s->timer[i];
