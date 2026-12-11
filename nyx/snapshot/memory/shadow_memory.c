@@ -288,6 +288,7 @@ self->ram_regions_num++;
 }
 }
 
+#define DEBUG_SHADOW_MEMCPY_VERSION 1
 #ifdef DEBUG_SHADOW_MEMCPY_VERSION
 /* memcpy version */
 for (uint8_t i = 0; i < self->ram_regions_num; i++) {
