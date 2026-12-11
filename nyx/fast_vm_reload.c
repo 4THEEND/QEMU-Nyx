@@ -137,8 +137,8 @@ static void report_page(fast_reload_t *self, bool classify, uint64_t phys,
             n++;
         }
     }
-    fprintf(stderr, "[NYX-VERIFY] missed page phys 0x%lx: %zu byte(s) differ in [0x%zx, 0x%zx], kvm-ring=%s\n",
-            phys, n, first, last, ring_saw(self, phys));
+    fprintf(stderr, "[NYX-VERIFY] pid %d missed page phys 0x%lx: %zu byte(s) differ in [0x%zx, 0x%zx], kvm-ring=%s\n",
+            getpid(), phys, n, first, last, ring_saw(self, phys));
     size_t start = first & ~(size_t)0xF;
     for (size_t k = start; k < start + 32 && k < TARGET_PAGE_SIZE; k += 16) {
         fprintf(stderr, "[NYX-VERIFY]   +%03zx snap:", k);
