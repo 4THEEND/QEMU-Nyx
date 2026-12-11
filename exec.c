@@ -1471,6 +1471,16 @@ bool cpu_physical_memory_snapshot_get_dirty(DirtyBitmapSnapshot *snap,
     return false;
 }
 
+#ifdef QEMU_NYX
+/* raw access to a DirtyBitmapSnapshot (struct is private to this file) */
+unsigned long *nyx_dirty_snapshot_bits(DirtyBitmapSnapshot *snap, ram_addr_t *start)
+{
+    *start = snap->start;
+    return snap->dirty;
+}
+#endif
+
+
 /* Called from RCU critical section */
 hwaddr memory_region_section_get_iotlb(CPUState *cpu,
                                        MemoryRegionSection *section)

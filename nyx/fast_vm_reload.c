@@ -101,10 +101,25 @@ static void sticky_add(uint64_t phys)
 /* Did KVM's dirty ring record this page during the execution? */
 static const char *ring_saw(fast_reload_t *self, uint64_t phys)
 {
-    static char buf[64];
-    int r = self->dirty_ring_state ? nyx_dirty_ring_seen(self->dirty_ring_state, phys) : -2;
+    static char buf[80];
+    const char *src;
+    int r;
+
+    if (self->dirty_bitmap_state) {
+        src = "bitmap";
+        r   = nyx_dirty_bitmap_seen(self->dirty_bitmap_state,
+                                    self->shadow_memory_state, phys);
+    } else if (self->dirty_ring_state) {
+        src = "ring";
+        r   = nyx_dirty_ring_seen(self->dirty_ring_state, phys);
+    } else {
+        src = "kvm";
+        r   = -2;                      /* FDL mode: no per-page record */
+    }
+
     int u = nyx_fdl_user_seen(self->fdl_user_state, self->shadow_memory_state, phys);
-    snprintf(buf, sizeof(buf), "%s user-fdl=%s",
+
+    snprintf(buf, sizeof(buf), "%s:%s user-fdl=%s", src,
              r == 1 ? "SEEN" : r == 0 ? "not-seen" : r == -1 ? "NO-SLOT" : "n/a",
              u == 1 ? "SEEN" : u == 0 ? "not-seen" : "n/a");
     return buf;
@@ -238,6 +253,9 @@ static void fast_snapshot_init_operation(fast_reload_t *self,
         case RELOAD_MEMORY_MODE_DIRTY_RING_DEBUG:
             self->dirty_ring_state = nyx_dirty_ring_init(self->shadow_memory_state);
             break;
+        case RELOAD_MEMORY_MODE_DIRTY_BITMAP:
+            self->dirty_bitmap_state = nyx_dirty_bitmap_init(self->shadow_memory_state);
+            break;
         }
 
         /* Classification: in FDL mode, also read KVM's dirty ring (if it is enabled). */
@@ -256,6 +274,12 @@ static void fast_snapshot_init_operation(fast_reload_t *self,
     }
 
     memory_global_dirty_log_start();
+    if (self->dirty_bitmap_state) {
+        /* RAM == snapshot here: drop the bits set at RAM allocation */
+        nyx_snapshot_nyx_dirty_bitmap_flush(self->dirty_bitmap_state,
+                                            self->shadow_memory_state);
+    }
+
     if (!pre_snapshot) {
         self->root_snapshot_created = true;
     }
@@ -288,10 +312,40 @@ static void fast_snapshot_restore_operation(fast_reload_t *self)
         num_dirty_pages += nyx_snapshot_nyx_dirty_ring_restore(self->dirty_ring_state,
                                                                self->shadow_memory_state, self->blocklist);
         break;
+    case RELOAD_MEMORY_MODE_DIRTY_BITMAP:
+        num_dirty_pages +=
+            nyx_snapshot_nyx_dirty_bitmap_restore(self->dirty_bitmap_state,
+                                                  self->shadow_memory_state,
+                                                  self->blocklist);
+        break;
     }
 
     num_dirty_pages += nyx_snapshot_user_fdl_restore(self->fdl_user_state, self->shadow_memory_state,
                                                      self->blocklist);
+
+    /* ring hardening: full compare/restore after an anomaly,
+     * and optionally every NYX_FULL_RESTORE_EVERY resets */
+    {
+        static long     every = -1;
+        static uint64_t resets;
+        if (every < 0) {
+            const char *e = getenv("NYX_FULL_RESTORE_EVERY");
+            every = e ? atol(e) : 0;
+        }
+        resets++;
+        bool anomaly  = nyx_dirty_ring_take_anomaly();
+        bool periodic = every > 0 && (resets % every) == 0;
+        if (anomaly || periodic) {
+            uint32_t fixed = nyx_snapshot_debug_restore(self->shadow_memory_state,
+                                                        self->blocklist, false);
+            num_dirty_pages += fixed;
+            if (anomaly || fixed) {
+                fprintf(stderr, "[NYX-RING] full restore (%s): %u page(s) fixed\n",
+                        anomaly ? "anomaly" : "periodic", fixed);
+            }
+        }
+    }
+    
 
     if (verify_enabled) {
         uint32_t missed = full_check(self, true, classify);
@@ -365,6 +419,11 @@ static inline void fast_snapshot_create_incremental_operation(fast_reload_t *sel
                                                     self->blocklist);
         nyx_snapshot_debug_save_root_pages(self->shadow_memory_state,
                                            self->blocklist, true);
+        break;
+    case RELOAD_MEMORY_MODE_DIRTY_BITMAP:
+        nyx_snapshot_nyx_dirty_bitmap_save_root_pages(self->dirty_bitmap_state,
+                                                      self->shadow_memory_state,
+                                                      self->blocklist);
         break;
     }
 
@@ -632,6 +691,7 @@ void fast_reload_restore(fast_reload_t *self)
     fast_snapshot_restore_operation(self);
     nyx_dirty_ring_seen_reset(self->dirty_ring_state);
     nyx_fdl_user_seen_reset(self->fdl_user_state);
+    nyx_dirty_bitmap_seen_reset(self->dirty_bitmap_state);
 
     /* NYX_WATCH: after the memory restore (the list is normally emptied
      * here, so bit=0 / pos=0 is expected). */

@@ -29,6 +29,7 @@ along with QEMU-PT.  If not, see <http://www.gnu.org/licenses/>.
 #include "nyx/snapshot/devices/nyx_device_state.h"
 #include "nyx/snapshot/memory/backend/nyx_dirty_ring.h"
 #include "nyx/snapshot/memory/backend/nyx_fdl.h"
+#include "nyx/snapshot/memory/backend/nyx_dirty_bitmap.h"
 #include "nyx/snapshot/memory/block_list.h"
 #include "nyx/snapshot/memory/nyx_fdl_user.h"
 #include "nyx/snapshot/memory/shadow_memory.h"
@@ -43,6 +44,7 @@ typedef enum FastReloadMemoryMode {
     RELOAD_MEMORY_MODE_FDL_DEBUG, /* FDL + debug mode */
     RELOAD_MEMORY_MODE_DIRTY_RING, /* fast page tracker build around KVM's dirty ring API */
     RELOAD_MEMORY_MODE_DIRTY_RING_DEBUG, /* dirty ring + debug mode */
+    RELOAD_MEMORY_MODE_DIRTY_BITMAP, /* KVM dirty bitmap via QEMU's migration client */
 } FastReloadMemoryMode;
 
 
@@ -66,6 +68,8 @@ typedef struct fast_reload_s {
 
     /* dirty ring state */
     nyx_dirty_ring_t *dirty_ring_state;
+    
+    nyx_dirty_bitmap_t *dirty_bitmap_state;
 
     /* state of user-level FDL */
     nyx_fdl_user_t *fdl_user_state;

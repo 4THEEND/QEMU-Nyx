@@ -1986,7 +1986,13 @@ static int kvm_init(MachineState *ms)
         GET_GLOBAL_STATE()->pt_trace_mode = true;
     }
 
-    if (ioctl(s->fd, KVM_CHECK_EXTENSION, KVM_CAP_NYX_FDL) == 1){
+    if (getenv("NYX_DIRTY_BITMAP")) {
+        s->nyx_dirty_ring = false;
+        fast_reload_set_mode(get_fast_reload_snapshot(),
+                             RELOAD_MEMORY_MODE_DIRTY_BITMAP);
+        fprintf(stderr, "[QEMU-NYX] dirty tracking: KVM dirty bitmap (no ring, no FDL)\n");
+    }
+    else if (ioctl(s->fd, KVM_CHECK_EXTENSION, KVM_CAP_NYX_FDL) == 1){
         s->nyx_dirty_ring = false;
         fast_reload_set_mode(get_fast_reload_snapshot(), RELOAD_MEMORY_MODE_FDL);
     }
@@ -2143,6 +2149,13 @@ static int kvm_init(MachineState *ms)
             s->manual_dirty_log_protect = false;
         }
     }
+    
+#ifdef QEMU_NYX
+    if (getenv("NYX_DIRTY_BITMAP")) {
+        /* classic mode: KVM_GET_DIRTY_LOG fetches and re-protects atomically */
+        s->manual_dirty_log_protect = false;
+    }
+#endif
 
 #ifdef KVM_CAP_VCPU_EVENTS
     s->vcpu_events = kvm_check_extension(s, KVM_CAP_VCPU_EVENTS);

@@ -99,51 +99,92 @@ void nyx_dirty_ring_pre_init(int kvm_fd, int vm_fd)
         ((dirty_ring_max_size_global / sizeof(struct kvm_dirty_gfn)) - 1);
 }
 
+/* ---- hardening ----------------------------------------------------------
+ * Any inconsistency between QEMU and KVM (invalid entry, index desync, reset
+ * count mismatch) sets ring_anomaly. The restore then does one full
+ * compare/restore of guest RAM (nyx_snapshot_debug_restore), so a missed page
+ * can never survive, and QEMU never aborts or writes out of bounds.
+ */
+#ifndef KVM_DIRTY_GFN_F_DIRTY
+#define KVM_DIRTY_GFN_F_DIRTY 0x1
+#endif
+#ifndef KVM_DIRTY_GFN_F_RESET
+#define KVM_DIRTY_GFN_F_RESET 0x2
+#endif
+
+static bool     ring_anomaly;
+static uint64_t ring_anomaly_count;
+
+bool nyx_dirty_ring_take_anomaly(void)
+{
+    bool a       = ring_anomaly;
+    ring_anomaly = false;
+    return a;
+}
+
+uint64_t nyx_dirty_ring_anomaly_count(void)
+{
+    return ring_anomaly_count;
+}
+
+static void ring_flag_anomaly(const char *why, uint64_t a, uint64_t b)
+{
+    ring_anomaly = true;
+    ring_anomaly_count++;
+    /* print the first 20, then one line every 1000 */
+    if (ring_anomaly_count <= 20 || ring_anomaly_count % 1000 == 0) {
+        fprintf(stderr, "[NYX-RING] anomaly #%lu: %s (0x%lx, 0x%lx) -> full restore\n",
+                ring_anomaly_count, why, a, b);
+    }
+}
+
+/* QEMU's index points to an empty entry while KVM wrote elsewhere:
+ * when both sides are in sync, the next entry KVM pushes is exactly at
+ * QEMU's index, so a dirty entry anywhere else means a desync. */
+static void dirty_ring_resync(void)
+{
+    uint32_t n = kvm_dirty_gfns_index_mask + 1;
+    for (uint32_t i = 1; i < n; i++) {
+        uint32_t idx   = kvm_dirty_gfns_index + i;
+        uint32_t flags = __atomic_load_n(
+            &kvm_dirty_gfns[idx & kvm_dirty_gfns_index_mask].flags, __ATOMIC_ACQUIRE);
+        if (flags & KVM_DIRTY_GFN_F_DIRTY) {
+            ring_flag_anomaly("index desync, jumping entries", i, idx);
+            kvm_dirty_gfns_index = idx;
+            return;
+        }
+    }
+}
+
 static inline void dirty_ring_collect(nyx_dirty_ring_t          *self,
                                       shadow_memory_t           *shadow_memory_state,
                                       snapshot_page_blocklist_t *blocklist,
                                       uint64_t                   slot,
                                       uint64_t                   gfn)
 {
-    static int warned_as, warned_slot, warned_gfn, warned_ro;
-
-    /* address space 1 (SMM) is not tracked: report once instead of asserting */
+    /* address space != 0 (SMM) or garbage: never index with it */
     if (slot & 0xFFFF0000) {
-        if (!warned_as++) {
-            fprintf(stderr, "[NYX-RING] entry for address space %lu (slot 0x%lx, gfn 0x%lx) "
-                    "ignored: not restored!\n", slot >> 16, slot, gfn);
-        }
+        ring_flag_anomaly("entry with invalid address space", slot, gfn);
         return;
     }
 
     /* the slot id comes from KVM: never index past our table (heap corruption) */
     if ((slot & 0xFFFF) >= self->kvm_region_slots_num) {
-        if (!warned_slot++) {
-            fprintf(stderr, "[NYX-RING] entry for slot %lu but only %u slot(s) known at init "
-                    "(gfn 0x%lx): memslot layout changed, page NOT restored!\n",
-                    slot & 0xFFFF, self->kvm_region_slots_num, gfn);
-        }
+        ring_flag_anomaly("entry for unknown slot", slot, gfn);
         return;
     }
 
     slot_t *kvm_region_slot = &self->kvm_region_slots[slot & 0xFFFF];
 
     if (gfn >= (kvm_region_slot->size >> 12)) {
-        if (!warned_gfn++) {
-            fprintf(stderr, "[NYX-RING] gfn 0x%lx beyond slot %lu (size 0x%lx): page NOT restored!\n",
-                    gfn, slot & 0xFFFF, kvm_region_slot->size);
-        }
+        ring_flag_anomaly("gfn beyond slot", slot, gfn);
         return;
     }
 
     set_bit(gfn, (void *)kvm_region_slot->seen);
 
     if (!kvm_region_slot->enabled) {
-        if (!warned_ro++) {
-            fprintf(stderr, "[NYX-RING] write reported in read-only slot %lu "
-                    "(gpa 0x%lx): page NOT restored!\n",
-                    slot & 0xFFFF, kvm_region_slot->gpa + (gfn << 12));
-        }
+        ring_flag_anomaly("write reported in read-only slot", slot, gfn);
         return;
     }
 
@@ -153,63 +194,64 @@ static inline void dirty_ring_collect(nyx_dirty_ring_t          *self,
     }
 }
 
-static void dirty_ring_flush_and_collect(nyx_dirty_ring_t *self,
-                                         shadow_memory_t  *shadow_memory_state,
-                                         snapshot_page_blocklist_t *blocklist,
-                                         int                        vm_fd)
+/* collect == false: only acknowledge the entries (pre-snapshot phase) */
+static void dirty_ring_harvest(nyx_dirty_ring_t          *self,
+                               shadow_memory_t           *shadow_memory_state,
+                               snapshot_page_blocklist_t *blocklist,
+                               int                        vm_fd,
+                               bool                       collect)
 {
-    struct kvm_dirty_gfn *entry   = NULL;
+    struct kvm_dirty_gfn *entry;
     int                   cleared = 0;
 
-    while (true) {
-        entry = &kvm_dirty_gfns[kvm_dirty_gfns_index & kvm_dirty_gfns_index_mask];
+    entry = &kvm_dirty_gfns[kvm_dirty_gfns_index & kvm_dirty_gfns_index_mask];
+    if ((__atomic_load_n(&entry->flags, __ATOMIC_ACQUIRE) & 0x3) == 0) {
+        dirty_ring_resync();
+    }
 
-        if ((entry->flags & 0x3) == 0) {
+    for (uint32_t guard = 0; guard <= kvm_dirty_gfns_index_mask; guard++) {
+        entry = &kvm_dirty_gfns[kvm_dirty_gfns_index & kvm_dirty_gfns_index_mask];
+        uint32_t flags = __atomic_load_n(&entry->flags, __ATOMIC_ACQUIRE);
+
+        if ((flags & 0x3) == 0) {
             break;
         }
 
-        if ((entry->flags & 0x1) == 1) {
-            dirty_ring_collect(self, shadow_memory_state, blocklist, entry->slot,
-                               entry->offset);
+        if (flags & KVM_DIRTY_GFN_F_DIRTY) {
+            uint32_t slot = entry->slot;
+            uint64_t off  = entry->offset;
+            if (collect) {
+                dirty_ring_collect(self, shadow_memory_state, blocklist, slot, off);
+            }
             cleared++;
-            entry->flags |= 0x2; // reset dirty entry
+            __atomic_store_n(&entry->flags, flags | KVM_DIRTY_GFN_F_RESET,
+                             __ATOMIC_RELEASE);
         } else {
-            nyx_abort("[%p] kvm_dirty_gfn -> flags: %d slot: %d offset: %lx\n",
-                      entry, entry->flags, entry->slot, entry->offset);
+            /* already harvested but never reset by KVM */
+            ring_flag_anomaly("stale harvested entry", flags, kvm_dirty_gfns_index);
         }
 
         kvm_dirty_gfns_index++;
     }
 
     int ret = ioctl(vm_fd, KVM_RESET_DIRTY_RINGS, 0);
-    assert(ret == cleared);
+    if (ret != cleared) {
+        ring_flag_anomaly("KVM_RESET_DIRTY_RINGS count mismatch (kvm, qemu)",
+                          (uint64_t)ret, (uint64_t)cleared);
+    }
+}
+
+static void dirty_ring_flush_and_collect(nyx_dirty_ring_t          *self,
+                                         shadow_memory_t           *shadow_memory_state,
+                                         snapshot_page_blocklist_t *blocklist,
+                                         int                        vm_fd)
+{
+    dirty_ring_harvest(self, shadow_memory_state, blocklist, vm_fd, true);
 }
 
 static void dirty_ring_flush(int vm_fd)
 {
-    struct kvm_dirty_gfn *entry   = NULL;
-    int                   cleared = 0;
-
-    while (true) {
-        entry = &kvm_dirty_gfns[kvm_dirty_gfns_index & kvm_dirty_gfns_index_mask];
-
-        if ((entry->flags & 0x3) == 0) {
-            break;
-        }
-
-        if ((entry->flags & 0x1) == 1) {
-            cleared++;
-            entry->flags |= 0x2; // reset dirty entry
-        } else {
-            nyx_abort("[%p] kvm_dirty_gfn -> flags: %d slot: %d offset: %lx\n",
-                      entry, entry->flags, entry->slot, entry->offset);
-        }
-
-        kvm_dirty_gfns_index++;
-    }
-
-    int ret = ioctl(vm_fd, KVM_RESET_DIRTY_RINGS, 0);
-    assert(ret == cleared);
+    dirty_ring_harvest(NULL, NULL, NULL, vm_fd, false);
 }
 
 /* init operation */

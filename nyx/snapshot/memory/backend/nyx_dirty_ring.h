@@ -2,6 +2,7 @@
 
 #include "nyx/snapshot/memory/block_list.h"
 #include "nyx/snapshot/memory/shadow_memory.h"
+#include <stdbool.h>
 #include <stdint.h>
 
 struct kvm_dirty_gfn {
@@ -61,3 +62,8 @@ void nyx_snapshot_nyx_dirty_ring_flush_and_collect(nyx_dirty_ring_t *self,
  * covers this address (the page can never be tracked by the ring). */
 int  nyx_dirty_ring_seen(nyx_dirty_ring_t *self, uint64_t phys);
 void nyx_dirty_ring_seen_reset(nyx_dirty_ring_t *self);
+
+/* hardening: true once per anomaly (invalid entry, desync, count mismatch);
+ * the caller must then do a full compare/restore of guest RAM */
+bool     nyx_dirty_ring_take_anomaly(void);
+uint64_t nyx_dirty_ring_anomaly_count(void);
